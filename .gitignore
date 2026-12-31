@@ -1,0 +1,42 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local settings and database files
+settings.json
+*.db
+*.db-wal
+*.db-shm
+database/
+Database/
+data/
+input/
+output/
+logs/
+
+# Source documents and business data (never commit)
+*.xls
+*.xlsx
+*.xlsm
+*.csv
+*.txt
+!requirements.txt
+*.pdf
+
+# Local secrets
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Build artifacts
+build/
+dist/
+*.spec
+# Private SAP Sales Cleaner classification profile (keep outside public repo)
+sap_sales_cleaner_profile.json
+
+# Brag launch video skill, working files, and rendered outputs
+brag-output/

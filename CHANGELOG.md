@@ -1,0 +1,73 @@
+# Changelog
+
+## v0.3.12 – Database optimisation, reconciliation reliability & stability
+
+### Added / changed
+- **Migration 007 (`007_v0312_reconciliation_and_indexes`):** Rebuilds `invoice_shipping_reconciliation` so `invoice_id` is nullable (fixing the `NOT NULL` crash on `UNMATCHED_SHIPPING_BILL`), enforces `CHECK (invoice_id IS NOT NULL OR shipping_bill_id IS NOT NULL)`, adds partial unique indexes for `NULL` sides, and adds `record_fingerprint`.
+- **Incremental reconciliation (`DB-001`):** `reconcile_all()` diffs desired unreviewed rows against stored `reviewed=0` rows by key and SHA-256 fingerprint, leaving unchanged rows untouched (`reconciliation_id` and `updated_at` preserved), treating cross-invoice reviewed links as linked, and returning `write_stats` (`inserted`, `updated`, `deleted`, `unchanged`, `elapsed_ms`).
+- **Database diagnostics & maintenance (`DB-002`–`DB-006`):** Added `core/db_maintenance_service.py`, `ui/db_diagnostics.py` (**Database Diagnostics** sidebar page), and `scripts/db_baseline.py` CLI covering per-table rows, payload JSON byte audit (including legacy `sales_fact_lines`), WAL checkpoint, online backup, disk-preflighted `VACUUM`, integrity/FK checks, and `EXPLAIN QUERY PLAN` timings.
+- **Unified migrations:** Consolidated migrations `002`–`007` into a single runner in `core/database.py` using SQLite's online backup API (`conn.backup()`) instead of `shutil.copy2` on WAL databases, skipping backup/`VACUUM` on empty fresh databases.
+- **SAP Cleaner & chunked import parity:** Added cross-chunk post-pass in `core/import_service.py` so `A/R Credit Memo` `Export` reclassification and duplicate `(invoice_no, product_code, serial_batch_no)` flags match full-batch runs; added `format="mixed"` date parsing and finite-number masking in `cleaner/sap_sales_cleaner.py`; checked SHA-256 duplicate before parsing non-SAP files; removed redundant `clean_dataframe(frame.head(2))` call.
+- **UI, caching, security & launcher hardening:** Cached `initialise_database()` with `@st.cache_resource`; keyed Sales Explorer caches on `DATABASE_PATH` and cached top KPI queries; cleared Sales Explorer caches on batch void/restore; triggered `st.rerun()` after non-duplicate imports; paginated and void-filtered reconciliation display; neutralized CSV formula injection (`CWE-1236`); escaped SQL `LIKE` wildcards (`ESCAPE '\'`); rejected binary OLE2/ZIP `.xls` in `sap_unicode_parser.py`; made `chardet` optional in `delimited_importer.py`; blocked DB folders inside `PROJECT_DIR`; skipped `pip install` in `run_windows.bat` when dependencies are already satisfied (`--update-deps` flag added).
+- **Tests:** Fixed unclosed SQLite handle in `tests/test_v020_core.py` and added `tests/test_v0312_reliability.py`.
+
+## v0.3.11 – SQLite storage optimisation
+
+### Added / changed
+- Removes the duplicate `source_payload_json` column from `cleaned_sales_fact_lines`; original SAP Item-wise Sales JSON remains stored in `raw_source_rows.payload_json`.
+- Keeps `source_raw_row_id` on each cleaned fact so the original source record remains traceable.
+- Updates streaming SAP import and manual cleaner reprocessing so new/rewritten cleaned facts store structured cleaned values and cleaner version, not another full source JSON payload.
+- Adds migration `006_v0311_remove_duplicate_cleaned_payload`, rebuilding the cleaned fact table while retaining its existing structured columns and indexes.
+- Adds a free-disk preflight (minimum 2.2× current main DB file size) and a consistent SQLite online backup named `*_pre_v0311_YYYYMMDD_HHMMSS.db` before the table rebuild.
+- Verifies cleaned and raw row counts, runs `PRAGMA foreign_key_check` and `PRAGMA integrity_check`, then runs `VACUUM` to compact the database.
+- Retains raw source rows, validation rows, source batches, the private cleaner profile and the configured database location.
+- Retains the v0.3.8 Windows Python 3.15 virtual-environment launcher.
+
+### Validation status
+- Python compilation and automated tests: passed (40 tests).
+- Synthetic legacy-schema migration test: passed.
+- Live production database migration and Windows launcher: not yet verified; follow `docs/UPGRADE_GUIDE-v0.3.11.md` and retain the pre-migration backup until application checks are complete.
+
+### Scope / limitations
+- This release removes duplicate JSON specifically from `cleaned_sales_fact_lines`. It does not remove payload columns from other source tables.
+- Reconciliation logic is not converted to incremental processing in this release.
+- Actual disk savings must be measured after the user's production database migration; the audit's JSON byte totals are not a guaranteed final file-size reduction.
+
+
+## v0.3.10 – Sales Explorer analytics and Transit Insurance defaults
+- Retains the v0.3.8 Python 3.15 virtual-environment launcher; does not use the v0.3.9 global-Python/no-venv approach.
+- Fixes KPI value clipping in Sales Data Explorer and Transit Insurance with responsive metric text wrapping.
+- Sets Transit Insurance Sum Insured basis to Total Amount (Incl. GST) by default; Invoice + 10% remains enabled by default.
+- Adds UOM-aware quantity KPIs in Sales Data Explorer; unlike units are never summed together.
+- Adds Month-on-Month and Year-on-Year sales comparisons with absolute and percentage change; quantity comparisons are grouped by UOM.
+- Adds Top 5 / Top 10 selection for Top Product Families.
+- Replaces default charts with Plotly charts using Indian number grouping on numeric axes, data labels and hover values.
+- No database migration is introduced; stored sales values and database location remain unchanged.
+
+
+## v0.3.8 – Windows launcher verification compatibility
+- Removes inline `python -c` checks that triggered `Access is denied` on the target Windows setup.
+- Validates the existing environment using `python --version` output.
+- Validates package consistency with `python -m pip check`.
+- Validates Streamlit with `python -m streamlit --version` before launching.
+- Retains explicit Python 3.15 selection and pip bootstrap through global pip's `--python` option.
+
+## v0.3.7 – Python 3.15 Windows launcher
+- Explicitly selects Python 3.15; no silent fallback to another Python version.
+- Creates `.venv` with `--without-pip` to avoid the failing `ensurepip` bootstrap path observed on the target PC.
+- Uses the global Python 3.15 pip and pip's `--python` option to bootstrap pip into the virtual environment.
+- Reuses a valid Python 3.15 environment and recreates an invalid or mismatched environment.
+- Verifies pip and required package imports before launching Streamlit.
+- Adds stage-specific error messages while preserving the existing database location and application code/data separation.
+
+
+## v0.3.6 – Indian numbering system display
+- Applies Indian comma grouping (e.g. 1,23,45,678.00) to numeric values in application data tables.
+- Displays monetary KPI values in lakh/crore units alongside the exact Indian-grouped value.
+- Applies Indian grouping to record counts, import progress, cleaner summaries and operational KPI values.
+- Formatting is presentation-only; SQLite values, calculations, exports and source records remain unchanged.
+
+## v0.3.5 – Transit Insurance Marketing exclusion
+- Excludes records classified as `Marketing` from Domestic, Export and Inter-Branch Transit Insurance monthly summaries.
+- Retains the existing exclusion of `Bank Charges`; Sample sales remain included unless classified as Marketing.
+- Uses the existing cleaner-generated `sale_category` field; no new classification logic or database migration.
