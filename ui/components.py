@@ -147,16 +147,32 @@ def render_sidebar_brand(db_path: str | None = None, version: str = APP_VERSION)
     )
 
 
-def render_sidebar_footer(db_path: str | None) -> None:
+def render_sidebar_footer(db_path: str | None, mode_label: str | None = None) -> None:
     import streamlit as st
     path_text = _esc(db_path or "Not configured")
+    badge = (
+        f'<span class="ti-pill ti-pill-teal" style="margin-bottom:0.35rem">{_esc(mode_label)}</span><br/>'
+        if mode_label
+        else ""
+    )
     st.sidebar.markdown(
         '<div class="ti-sb-footer">'
-        "<strong>Private Database</strong>"
+        "<strong>Shared / Local Database</strong>"
+        f"{badge}"
         f'<span class="ti-sb-dbpath">{path_text}</span>'
         "</div>",
         unsafe_allow_html=True,
     )
+
+
+def clamp_page_number(current: int | None, total_pages: int) -> int:
+    """Keep pagination values within [1, max(1, total_pages)] after filter changes."""
+    upper = max(1, int(total_pages))
+    try:
+        val = int(current) if current is not None else 1
+    except (TypeError, ValueError):
+        val = 1
+    return max(1, min(val, upper))
 
 
 def _is_financial_col(col_name: str) -> bool:
@@ -282,7 +298,10 @@ def render_plotly(fig, key: str | None = None) -> None:
 
 def run_fragment(fn):
     """Wrap a function with `st.fragment` when available (Streamlit >= 1.37)."""
-    import streamlit as st
+    try:
+        import streamlit as st
+    except ImportError:
+        return fn
     frag = getattr(st, "fragment", None)
     if callable(frag):
         return frag(fn)

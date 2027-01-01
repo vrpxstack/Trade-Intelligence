@@ -5,6 +5,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+from core.excel_export_service import dataframe_to_excel_bytes
 from core.parsing_utils import dataframe_to_safe_csv_bytes
 from core.sales_analytics_service import (
     get_sales_rows,
@@ -13,6 +14,7 @@ from core.sales_analytics_service import (
 )
 from ui.cache import (
     cached_cleaner_validation_review,
+    cached_hana_sync_status,
     cached_sales_breakdown,
     cached_sales_comparison,
     cached_sales_dashboard_bundle,
@@ -29,6 +31,7 @@ from ui.charts import (
     period_comparison_chart,
 )
 from ui.components import (
+    clamp_page_number,
     render_chart_header,
     render_empty_state,
     render_filter_chips,
@@ -39,6 +42,7 @@ from ui.components import (
     render_section_header,
     run_fragment,
 )
+from ui.export_panel import render_sales_custom_export_panel
 from ui.formatting import format_indian_compact, format_indian_number, show_dataframe
 from ui.theme import PALETTE
 
@@ -218,80 +222,134 @@ def _render_transaction_details_fragment(key: str, filters: dict) -> None:
     c1, c2, c3 = st.columns([1, 1, 1])
     page_size = c1.selectbox("Rows per page", [100, 250, 500, 1000], index=0, key="sales_page_size")
     total_pages = max(1, (matching_rows + page_size - 1) // page_size)
+    if "sales_page_num" in st.session_state:
+        st.session_state["sales_page_num"] = clamp_page_number(st.session_state["sales_page_num"], total_pages)
     page = c2.number_input("Page", min_value=1, max_value=total_pages, value=1, step=1, key="sales_page_num")
     raw_mode = c3.checkbox("Raw sortable numbers", value=False, key="sales_raw_numbers")
 
     result_df = pd.DataFrame(get_sales_rows(filters, limit=page_size, offset=(page - 1) * page_size))
     show_dataframe(result_df, raw_numeric=raw_mode, use_container_width=True, hide_index=True, height=440)
-    st.download_button(
-        "Download current page (CSV)",
-        dataframe_to_safe_csv_bytes(result_df),
-        f"sales_details_page_{page}.csv",
-        "text/csv",
-    )
+    if not result_df.empty:
+        dl1, dl2 = st.columns([1, 1])
+        dl1.download_button(
+            "Download page (CSV)",
+            dataframe_to_safe_csv_bytes(result_df),
+            f"sales_details_page_{page}.csv",
+            "text/csv",
+            key="sales_dl_page_csv",
+        )
+        dl2.download_button(
+            "Download page (Excel)",
+            dataframe_to_excel_bytes(result_df, sheet_name="Sales Details"),
+            f"sales_details_page_{page}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="sales_dl_page_xlsx",
+        )
 
 
 def render_sales_explorer() -> None:
     key = db_key()
     meta = cached_sales_meta(key)
+    shared_mode = meta.get("mode") == "shared_hana"
     total_lines = meta["total_lines"]
     pending = meta["pending_rows"]
     active_batches = meta["active_batches"]
     review_rows = meta["review_rows"]
+    cancelled_rows = meta.get("cancelled_rows", 0)
 
-    badges = [("SAP Cleaner v7", "navy"), ("No currency conversion", "slate")]
+    badges = (
+        [("Shared HANA DB · Live RO", "teal"), ("SAP Cleaner v7", "navy"), ("No currency conversion", "slate")]
+        if shared_mode
+        else [("Standalone DB", "navy"), ("SAP Cleaner v7", "navy"), ("No currency conversion", "slate")]
+    )
     if pending > 0:
         badges.append((f"{format_indian_number(pending, 0)} awaiting cleaning", "warning"))
     elif review_rows > 0:
         badges.append((f"{format_indian_number(review_rows, 0)} flagged review", "warning"))
+    if shared_mode and cancelled_rows > 0:
+        badges.append((f"{format_indian_number(cancelled_rows, 0)} cancelled excluded", "slate"))
 
     render_page_header(
         "Sales Data Explorer",
-        "Filter-driven analytics directly over cleaner-backed SQLite sales facts with Indian numbering and UOM-safe totals.",
+        "Live read-only analytics over SAP-Daily-Sales-Automation's consolidated SQLite facts with Indian numbering."
+        if shared_mode
+        else "Filter-driven analytics directly over cleaner-backed SQLite sales facts with Indian numbering and UOM-safe totals.",
         badges=badges,
     )
 
+    if shared_mode:
+        sync = cached_hana_sync_status(key) or {}
+        latest = sync.get("latest_run") or {}
+        latest_status = latest.get("status") or "No runs yet"
+        if latest_status == "FAILED":
+            st.warning(
+                f"Latest scheduled HANA extraction failed ({latest.get('from_date')} → {latest.get('to_date')}): "
+                f"{latest.get('error_text') or 'See SAP-Daily-Sales-Automation logs.'} "
+                "Showing the last committed snapshot."
+            )
+        elif latest:
+            fy_text = ", ".join(sync.get("fy_labels") or []) or "—"
+            completed_at = latest.get("completed_at") or latest.get("started_at") or "—"
+            st.caption(
+                f"Latest HANA pull: **{latest_status}** ({latest.get('from_date')} → {latest.get('to_date')}) · "
+                f"Completed: `{completed_at}` · FYs loaded: {fy_text} · "
+                f"Reversal events: {format_indian_number(sync.get('cancellation_events', 0), 0)}"
+            )
+
     render_kpi_grid(
         [
-            {"label": "Cleaned sales lines", "value": format_indian_number(total_lines, 0), "accent": "navy"},
+            {"label": "Active sales lines", "value": format_indian_number(total_lines, 0), "accent": "navy"},
             {
                 "label": "Awaiting cleaning",
                 "value": format_indian_number(pending, 0),
                 "accent": "warning" if pending > 0 else "success",
             },
-            {"label": "Active SAP batches", "value": format_indian_number(active_batches, 0), "accent": "teal"},
+            {
+                "label": "Completed HANA runs" if shared_mode else "Active SAP batches",
+                "value": format_indian_number(active_batches, 0),
+                "accent": "teal",
+            },
             {
                 "label": "Flagged for review",
                 "value": format_indian_number(review_rows, 0),
+                "sub": f"{format_indian_number(cancelled_rows, 0)} cancelled excluded" if shared_mode else None,
                 "accent": "warning" if review_rows > 0 else "success",
             },
         ],
         columns=4,
     )
 
-    with st.expander("SAP Sales Cleaner — prepare / refresh data", expanded=(total_lines == 0 or pending > 0)):
-        st.write(
-            "SAP Item-wise Sales is processed using the saved SAP_Sales_Cleaner_v7_Faster rules. "
-            "Original imported rows remain unchanged; cleaned facts and validation results are stored separately."
-        )
-        if active_batches == 0:
-            st.info("Import an SAP Item-wise Sales file in Data Management → Import Centre first.")
-        else:
-            if st.button("Run SAP Sales Cleaner", type="primary"):
-                with st.spinner("Cleaning and validating SAP sales batches…"):
-                    try:
-                        results = normalize_all_sales_batches()
-                        clear_sales_caches()
-                        added = sum(r["rows_normalized"] for r in results if not r.get("already_current"))
-                        reviews = sum(r.get("rows_review", 0) for r in results)
-                        st.success(
-                            f"Cleaner completed. {format_indian_number(added, 0)} rows refreshed/processed; "
-                            f"{format_indian_number(reviews, 0)} rows flagged for review."
-                        )
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"SAP Sales Cleaner failed: {exc}")
-            st.caption("Duplicate invoice/code/batch combinations and GST or total mismatches are flagged, never deleted.")
+    if shared_mode:
+        with st.expander("Data source — managed by SAP-Daily-Sales-Automation", expanded=(total_lines == 0)):
+            st.info(
+                "This workspace is connected read-only to the shared SQLite database. "
+                "Run SAP HANA extractions and incremental cleaning in **SAP-Daily-Sales-Automation** (sole writer); "
+                "dashboards auto-refresh on the next interaction after a pull commits."
+            )
+    else:
+        with st.expander("SAP Sales Cleaner — prepare / refresh data", expanded=(total_lines == 0 or pending > 0)):
+            st.write(
+                "SAP Item-wise Sales is processed using the saved SAP_Sales_Cleaner_v7_Faster rules. "
+                "Original imported rows remain unchanged; cleaned facts and validation results are stored separately."
+            )
+            if active_batches == 0:
+                st.info("Import an SAP Item-wise Sales file in Data Management → Import Centre first.")
+            else:
+                if st.button("Run SAP Sales Cleaner", type="primary"):
+                    with st.spinner("Cleaning and validating SAP sales batches…"):
+                        try:
+                            results = normalize_all_sales_batches()
+                            clear_sales_caches()
+                            added = sum(r["rows_normalized"] for r in results if not r.get("already_current"))
+                            reviews = sum(r.get("rows_review", 0) for r in results)
+                            st.success(
+                                f"Cleaner completed. {format_indian_number(added, 0)} rows refreshed/processed; "
+                                f"{format_indian_number(reviews, 0)} rows flagged for review."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"SAP Sales Cleaner failed: {exc}")
+                st.caption("Duplicate invoice/code/batch combinations and GST or total mismatches are flagged, never deleted.")
 
     if total_lines == 0:
         render_empty_state(
@@ -383,6 +441,18 @@ def render_sales_explorer() -> None:
         columns=4,
     )
     st.caption("Values retain the SAP source report's numeric basis. No currency conversion is applied.")
+
+    matching_rows = cached_sales_row_count(key, filters)
+    render_sales_custom_export_panel(
+        key=key,
+        filters=filters,
+        bundle=bundle,
+        matching_rows=matching_rows,
+        get_top_families_fn=lambda: pd.DataFrame(cached_sales_breakdown(key, "product_family", filters, 10)).rename(
+            columns={"dimension": "Product Family"}
+        ),
+        get_detail_rows_fn=lambda lim: pd.DataFrame(get_sales_rows(filters, limit=lim, offset=0)),
+    )
 
     quantity_rows = bundle["quantities"]
     if quantity_rows:

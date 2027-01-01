@@ -1,7 +1,7 @@
 """Shared design tokens, offline-first stylesheet, and brand mark for Trade Intelligence."""
 from __future__ import annotations
 
-APP_VERSION = "v0.3.12"
+APP_VERSION = "v0.3.13"
 
 PALETTE = {
     "navy_dark": "#143655",

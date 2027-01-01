@@ -1,5 +1,5 @@
 """Month-wise transit insurance sales summaries from cleaner-backed SQLite facts."""
-from core.database import get_connection
+from core.database import get_connection, get_readonly_connection, is_shared_hana_db
 
 
 def get_transit_monthly_sales(start_date=None, end_date=None, division=None, branch=None):
@@ -38,11 +38,14 @@ def get_transit_monthly_sales(start_date=None, end_date=None, division=None, bra
 
 def get_transit_monthly_sales_fast(start_date=None, end_date=None, division=None, branch=None):
     """Single-scan conditional aggregation producing identical domestic/export/inter_branch series."""
+    shared = is_shared_hana_db()
+    read_conn = get_readonly_connection if shared else get_connection
     clauses = [
-        "b.status != 'VOIDED'",
         "f.invoice_date IS NOT NULL",
         "COALESCE(f.sale_category, '') NOT IN ('Bank Charges', 'Marketing')",
     ]
+    if not shared:
+        clauses.insert(0, "b.status != 'VOIDED'")
     params = []
     if start_date:
         clauses.append("f.invoice_date >= ?"); params.append(str(start_date))
@@ -53,6 +56,11 @@ def get_transit_monthly_sales_fast(start_date=None, end_date=None, division=None
     if branch:
         clauses.append("f.branch IN (" + ",".join("?" for _ in branch) + ")"); params.extend(branch)
     where = " AND ".join(clauses)
+    from_sql = (
+        "FROM v_sales_facts_active f"
+        if shared
+        else "FROM cleaned_sales_fact_lines f JOIN source_batches b ON b.batch_id=f.source_batch_id"
+    )
 
     dom = "(f.sale_type='Domestic' AND COALESCE(f.sale_classification,'')!='Inter-Branch Sale')"
     exp = "(f.sale_type='Export')"
@@ -72,12 +80,12 @@ def get_transit_monthly_sales_fast(start_date=None, end_date=None, division=None
         SUM(CASE WHEN {ib} THEN COALESCE(f.total_amount,0) ELSE 0 END) AS ib_inc,
         COUNT(DISTINCT CASE WHEN {ib} THEN f.invoice_no END) AS ib_inv,
         SUM(CASE WHEN {ib} THEN 1 ELSE 0 END) AS ib_lines
-        FROM cleaned_sales_fact_lines f JOIN source_batches b ON b.batch_id=f.source_batch_id
+        {from_sql}
         WHERE {where}
         GROUP BY substr(f.invoice_date,1,7) ORDER BY month"""
 
     result = {"domestic": [], "export": [], "inter_branch": []}
-    with get_connection() as conn:
+    with read_conn() as conn:
         for row in conn.execute(sql, params).fetchall():
             month = row["month"]
             if row["dom_lines"]:
@@ -109,20 +117,25 @@ def get_transit_monthly_sales_fast(start_date=None, end_date=None, division=None
 
 def get_transit_meta():
     """Return active row count, date bounds, and division/branch filters on one connection."""
-    with get_connection() as conn:
+    shared = is_shared_hana_db()
+    read_conn = get_readonly_connection if shared else get_connection
+    from_sql = (
+        "FROM v_sales_facts_active f"
+        if shared
+        else "FROM cleaned_sales_fact_lines f JOIN source_batches b ON b.batch_id=f.source_batch_id"
+    )
+    base_where = "1=1" if shared else "b.status!='VOIDED'"
+    with read_conn() as conn:
         summary = conn.execute(
-            """SELECT COUNT(*), MIN(f.invoice_date), MAX(f.invoice_date)
-               FROM cleaned_sales_fact_lines f JOIN source_batches b ON b.batch_id=f.source_batch_id
-               WHERE b.status!='VOIDED'"""
+            f"SELECT COUNT(*), MIN(f.invoice_date), MAX(f.invoice_date) {from_sql} WHERE {base_where}"
         ).fetchone()
         count, min_date, max_date = int(summary[0] or 0), summary[1], summary[2]
         options = {"division": [], "branch": []}
         if count:
             for field in ("division", "branch"):
                 rows = conn.execute(
-                    f"""SELECT DISTINCT f.{field} AS value
-                        FROM cleaned_sales_fact_lines f JOIN source_batches b ON b.batch_id=f.source_batch_id
-                        WHERE b.status!='VOIDED' AND f.{field} IS NOT NULL AND TRIM(f.{field})!=''
+                    f"""SELECT DISTINCT f.{field} AS value {from_sql}
+                        WHERE {base_where} AND f.{field} IS NOT NULL AND TRIM(f.{field})!=''
                         ORDER BY f.{field} COLLATE NOCASE"""
                 ).fetchall()
                 options[field] = [r["value"] for r in rows]

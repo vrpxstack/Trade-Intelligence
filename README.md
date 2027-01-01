@@ -1,3 +1,19 @@
+## v0.3.13 – Shared HANA SQLite DB, shared cleaner rules, Custom Excel Export & SQL Explorer
+
+- Adds read-only **Shared HANA DB** integration with `SAP-Daily-Sales-Automation` (schema `v3`):
+  - First-time setup now accepts either an exact shared `.sqlite3` / `.db` / `.sqlite` file path or a local folder (`export_intelligence.db`), retaining the repo-boundary guard.
+  - Isolates Trade Intelligence's operational migrations inside **`ti_schema_migrations`** (`TEXT`) when connected to a shared database (never modifying SDSA's `INTEGER` `schema_migrations` table).
+  - Opens read-only URI connections (`mode=ro`, `query_only = ON`, `busy_timeout = 60000`) for Sales Explorer and Transit Insurance analytics queries against `v_sales_facts_active` (automatically excluding `CANCELLED` SAP invoices).
+  - Keys caches on `get_db_file_signature()` (DB + WAL `mtime_ns:size`) so dashboards auto-refresh on the next interaction after a scheduled HANA pull commits.
+  - Adds sidebar DB mode badge, live HANA sync status / failed-run warning in Sales Explorer, sole-writer guidance in Data Management, and SDSA table entries in Database Diagnostics.
+  - Documents the cross-repo contract in [`docs/SHARED_DB_CONTRACT.md`](docs/SHARED_DB_CONTRACT.md).
+- **Shared cleaner rules (`shared_cleaner_rules.json`):** `cleaner/profile.py` and `cleaner/sap_sales_cleaner.py` now prefer `<DB folder>/shared_cleaner_rules.json` matching `SAP-Daily-Sales-Automation`'s non-regex rule schema and `cleaner_rules_hash()`, while keeping legacy `sap_sales_cleaner_profile.json` working with regex validation and a deprecation warning.
+- **Custom Excel Export & formula-safe `.xlsx` service:** Adds `core/excel_export_service.py` (streaming `openpyxl` write-only `.xlsx` with raw numeric formatting, real `DD-MM-YYYY` dates, CWE-1236 `data_type="s"` formula protection, frozen header, auto-filter, filename & sheet-name sanitization) and reusable `ui/export_panel.py` (quick presets, column picker, sheet picker, clamped row limit, custom filename, signature-guarded lazy builds) across **Sales Data Explorer**, **Transit Insurance**, and **Reconciliation** (plus validation issue Excel export).
+- **Read-only SQL Query Explorer:** Adds a lazy-loaded browser SQL workspace (`core/sql_explorer_service.py`, `ui/sql_explorer.py`) backed by `mode=ro` + `PRAGMA query_only = ON`, single-statement read-only validation, starter templates, searchable schema browser, execution timing, and Excel/CSV downloads (no Jupyter or Python needed; optional external Jupyter snippet included).
+- Fixes the silent ISO date month/day swap bug in `cleaner/sap_sales_cleaner.py` (`parse_invoice_dates()` parses `YYYY-MM-DD` / `YYYY/MM/DD` strictly Y-M-D and non-ISO strings day-first).
+- Clamps pagination `number_input` state (`clamp_page_number()`) after filter changes, hides empty CSV download buttons, and makes `run_fragment()` fall back safely when `streamlit` is absent.
+- Adds `tests/test_shared_db_integration.py`, `tests/test_shared_cleaner_parity.py` (exact 28-column + validation + hash parity with SDSA), and `tests/test_excel_and_sql_explorer.py`.
+
 ## v0.3.12 – Database optimisation, reconciliation reliability & stability
 
 - Adds migration `007_v0312_reconciliation_and_indexes` (fixes `UNMATCHED_SHIPPING_BILL` `NOT NULL` constraint, prevents duplicate `NULL`-sided rows, adds `record_fingerprint`).
@@ -72,7 +88,7 @@ Numeric values throughout the interface use Indian comma grouping (for example, 
 
 # Trade Intelligence
 
-**Current release: v0.3.11 — SQLite storage optimisation**
+**Current release: v0.3.13 — Shared HANA SQLite database integration & ISO date fix**
 
 **Integrated Sales, Export & Insurance Operations**
 
@@ -190,7 +206,7 @@ Never commit SQLite databases, the private cleaner profile, actual source workbo
 - Advanced IRM-to-invoice allocation and bank realization dashboards are not complete.
 - Invoice-to-shipping-bill matching remains a separate operational view based on SAP Export Sales and EDIS.
 
-Current version: **v0.3.11**.
+Current version: **v0.3.13**.
 
 
 ## Transit Insurance workspace (introduced in v0.3.2; retained in v0.3.5)

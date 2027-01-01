@@ -5,9 +5,10 @@ import pandas as pd
 import streamlit as st
 
 from config import SOURCE_TYPES
-from core.database import get_connection
+from core.database import get_connection, is_shared_hana_db
 from core.import_service import import_uploaded_file
 from core.normalization_service import normalize_all_supported_batches
+from core.excel_export_service import dataframe_to_excel_bytes
 from core.parsing_utils import dataframe_to_safe_csv_bytes
 from core.reconciliation_service import get_reconciliation_rows, reconcile_all
 from core.validation_service import validate_all_batches
@@ -23,6 +24,7 @@ from ui.cache import (
 )
 from ui.charts import status_breakdown_chart
 from ui.components import (
+    clamp_page_number,
     render_chart_header,
     render_empty_state,
     render_html_table,
@@ -32,6 +34,7 @@ from ui.components import (
     render_section_header,
     run_fragment,
 )
+from ui.export_panel import render_recon_custom_export_panel
 from ui.formatting import format_indian_number, show_dataframe
 from ui.theme import APP_VERSION
 
@@ -51,6 +54,11 @@ def _render_import_tab() -> None:
     )
     left, right = st.columns([1, 2])
     source_type = left.selectbox("Select source", list(SOURCE_TYPES.keys()))
+    if source_type == "SAP Item-wise Sales" and is_shared_hana_db():
+        st.info(
+            "Connected to shared HANA database: **SAP-Daily-Sales-Automation** is the sole automated writer "
+            "for SAP Item-wise Sales. Use this uploader only for non-HANA sources or emergency manual archives."
+        )
     accepted = _accepted_extensions(source_type)
     uploaded = right.file_uploader(
         f"Upload {source_type} ({', '.join('.' + x for x in accepted)})",
@@ -309,11 +317,18 @@ def _render_validation_tab(batches: pd.DataFrame) -> None:
     if r["issue_samples"]:
         issues_df = pd.DataFrame(r["issue_samples"])
         show_dataframe(issues_df, use_container_width=True, hide_index=True)
-        st.download_button(
+        v1, v2 = st.columns([1, 1])
+        v1.download_button(
             "Download issue samples (CSV)",
             data=dataframe_to_safe_csv_bytes(issues_df),
             file_name=f"validation_issues_batch_{r['batch_id']}.csv",
             mime="text/csv",
+        )
+        v2.download_button(
+            "Download issue samples (Excel)",
+            data=dataframe_to_excel_bytes(issues_df, sheet_name="Validation Issues"),
+            file_name=f"validation_issues_batch_{r['batch_id']}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     else:
         st.success("No missing or invalid values were found in the configured checks for this batch.")
@@ -334,6 +349,8 @@ def _render_reconciliation_explorer(key: str) -> None:
     page_size = c2.selectbox("Rows / page", [100, 250, 500, 1000], index=0, key="rec_page_size")
     total_rec = cached_reconciliation_count(key, chosen_status)
     total_pages = max(1, (total_rec + page_size - 1) // page_size)
+    if "rec_page_num" in st.session_state:
+        st.session_state["rec_page_num"] = clamp_page_number(st.session_state["rec_page_num"], total_pages)
     rec_page = c3.number_input("Page", min_value=1, max_value=total_pages, value=1, step=1, key="rec_page_num")
     raw_mode = c4.checkbox("Raw sortable numbers", value=False, key="rec_raw_numbers")
 
@@ -345,12 +362,28 @@ def _render_reconciliation_explorer(key: str) -> None:
         get_reconciliation_rows(chosen_status, limit=page_size, offset=(rec_page - 1) * page_size)
     )
     show_dataframe(shown, raw_numeric=raw_mode, use_container_width=True, hide_index=True, height=440)
-    st.download_button(
-        "Download current page (CSV)",
-        dataframe_to_safe_csv_bytes(shown),
-        "invoice_shipping_reconciliation.csv",
-        "text/csv",
-    )
+    if not shown.empty:
+        r1, r2 = st.columns([1, 1])
+        r1.download_button(
+            "Download page (CSV)",
+            dataframe_to_safe_csv_bytes(shown),
+            "invoice_shipping_reconciliation.csv",
+            "text/csv",
+            key="rec_dl_page_csv",
+        )
+        r2.download_button(
+            "Download page (Excel)",
+            dataframe_to_excel_bytes(shown, sheet_name="Reconciliation"),
+            "invoice_shipping_reconciliation_page.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="rec_dl_page_xlsx",
+        )
+        render_recon_custom_export_panel(
+            key=key,
+            chosen_status=chosen_status,
+            total_rec=total_rec,
+            get_rows_fn=lambda lim: pd.DataFrame(get_reconciliation_rows(chosen_status, limit=lim, offset=0)),
+        )
 
 
 def _render_reconciliation_tab(key: str, batches: pd.DataFrame, norm_stats: dict) -> None:

@@ -5,13 +5,16 @@ import pandas as pd
 import streamlit as st
 
 import config
-from core.database import get_connection
+from core.database import get_connection, get_db_file_signature
+from core.sql_explorer_service import list_database_objects
 from core.db_maintenance_service import get_database_diagnostics
 from core.reconciliation_service import (
     get_reconciliation_count,
     get_reconciliation_statuses,
 )
 from core.sales_analytics_service import (
+    get_cleaner_validation_review_rows,
+    get_hana_sync_status,
     get_sales_breakdown,
     get_sales_dashboard_bundle,
     get_sales_explorer_meta,
@@ -27,7 +30,8 @@ from core.transit_insurance_service import (
 
 
 def db_key() -> str:
-    return str(config.DATABASE_PATH or "")
+    """Include DB/WAL mtime+size so external SDSA commits auto-invalidate caches."""
+    return get_db_file_signature()
 
 
 def _freeze_filters(filters: dict) -> tuple:
@@ -161,19 +165,13 @@ def cached_sector_mappings(key: str) -> list[dict]:
 
 
 @st.cache_data(ttl=120, show_spinner=False)
+def cached_hana_sync_status(key: str) -> dict | None:
+    return get_hana_sync_status()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
 def cached_cleaner_validation_review(key: str) -> pd.DataFrame:
-    with get_connection() as conn:
-        return pd.read_sql_query(
-            """SELECT v.source_excel_row AS [Source Row], v.invoice_no AS [Invoice No],
-                v.party_code AS [Party Code], v.product_code AS [Product Code], v.cgst_validation AS [CGST],
-                v.sgst_validation AS [SGST], v.igst_validation AS [IGST], v.validation_status AS [Status],
-                v.validation_details AS [Details], v.duplicate_invoice_item AS [Duplicate],
-                v.reconciliation_difference AS [Reconciliation Difference]
-                FROM cleaned_sales_validation v JOIN source_batches b ON b.batch_id=v.source_batch_id
-                WHERE b.status!='VOIDED' AND v.validation_status='Review'
-                ORDER BY v.source_batch_id DESC, v.source_excel_row LIMIT 1000""",
-            conn,
-        )
+    return pd.DataFrame(get_cleaner_validation_review_rows(limit=1000))
 
 
 # --- Transit Insurance ---
@@ -201,6 +199,11 @@ def cached_db_diagnostics(key: str) -> dict:
     return get_database_diagnostics()
 
 
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_db_schema(key: str) -> list[dict]:
+    return list_database_objects()
+
+
 def _thaw_filters(frozen: tuple) -> dict:
     out = {}
     multi_keys = {"division", "branch", "product_family", "sector", "sale_type", "sale_nature", "sale_category"}
@@ -214,6 +217,7 @@ def _thaw_filters(frozen: tuple) -> dict:
 
 _SALES_CACHES = (
     cached_sales_meta,
+    cached_hana_sync_status,
     cached_sales_filter_options,
     _cached_dashboard_bundle_inner,
     _cached_breakdown_inner,
@@ -246,6 +250,7 @@ def clear_data_management_caches() -> None:
 
 def clear_diagnostics_cache() -> None:
     cached_db_diagnostics.clear()
+    cached_db_schema.clear()
 
 
 def clear_all_data_caches() -> None:
