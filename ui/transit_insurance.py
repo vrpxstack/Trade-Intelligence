@@ -5,6 +5,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+from core.excel_export_service import dataframe_to_excel_bytes
 from core.parsing_utils import dataframe_to_safe_csv_bytes
 from ui.cache import cached_transit_meta, cached_transit_monthly, db_key
 from ui.charts import transit_monthly_chart
@@ -17,6 +18,7 @@ from ui.components import (
     render_plotly,
     run_fragment,
 )
+from ui.export_panel import render_transit_custom_export_panel
 from ui.formatting import format_indian_compact, format_indian_number
 
 _SECTIONS = (
@@ -63,17 +65,25 @@ def _render_category_table(df: pd.DataFrame, file_slug: str) -> None:
         decimals_map={"Invoices": 0, "Item Lines": 0},
         totals=totals,
     )
-    st.download_button(
-        f"Download {file_slug.replace('_', ' ')} summary (CSV)",
+    d1, d2 = st.columns([1, 1])
+    d1.download_button(
+        f"Download {file_slug.replace('_', ' ')} (CSV)",
         dataframe_to_safe_csv_bytes(df),
         f"transit_insurance_{file_slug}.csv",
         "text/csv",
         key=f"ti_dl_{file_slug}",
     )
+    d2.download_button(
+        f"Download {file_slug.replace('_', ' ')} (Excel)",
+        dataframe_to_excel_bytes(df, sheet_name=file_slug.replace("_", " ").title()),
+        f"transit_insurance_{file_slug}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"ti_dl_{file_slug}_xlsx",
+    )
 
 
 @run_fragment
-def _render_si_workbench(data: dict) -> None:
+def _render_si_workbench(data: dict, key: str = "") -> None:
     c1, c2, c3 = st.columns([1.4, 1.3, 0.9])
     si_base = c1.selectbox(
         "Invoice value basis for SI",
@@ -142,6 +152,24 @@ def _render_si_workbench(data: dict) -> None:
 
     has_any = any(not df.empty for df in prepared.values())
     if has_any:
+        overview_df = pd.DataFrame([
+            {
+                "Category": title,
+                "Amount (Excl. GST)": round(float(prepared[key]["Amount (Excl. GST)"].sum()), 2) if not prepared[key].empty else 0.0,
+                "Total Amount (Incl. GST)": round(float(prepared[key]["Total Amount (Incl. GST)"].sum()), 2) if not prepared[key].empty else 0.0,
+                "Calculated Sum Insured": round(float(prepared[key]["Calculated Sum Insured"].sum()), 2) if not prepared[key].empty else 0.0,
+                "Invoices": int(prepared[key]["Invoices"].sum()) if not prepared[key].empty else 0,
+                "Item Lines": int(prepared[key]["Item Lines"].sum()) if not prepared[key].empty else 0,
+            }
+            for title, key in _SECTIONS
+        ])
+        render_transit_custom_export_panel(
+            key=key,
+            overview_df=overview_df,
+            prepared=prepared,
+            si_base=si_base,
+            uplift=uplift,
+        )
         render_chart_header(
             "Monthly Calculated Sum Insured by category",
             f"{chart_mode} · {'Invoice + 10%' if uplift else 'Invoice value'} ({si_base})",
@@ -213,7 +241,7 @@ def render_transit_insurance() -> None:
     s_date, e_date, div_tuple, br_tuple = st.session_state["transit_filters"]
 
     data = cached_transit_monthly(key, s_date, e_date, div_tuple, br_tuple)
-    _render_si_workbench(data)
+    _render_si_workbench(data, key=key)
 
     st.info(
         "Currency limitation: SAP Item-wise Sales does not contain a currency field. These totals retain the source "

@@ -6,6 +6,7 @@ import streamlit as st
 
 import config
 from core.database import get_connection, get_db_file_signature
+from core.sql_explorer_service import list_database_objects
 from core.db_maintenance_service import get_database_diagnostics
 from core.reconciliation_service import (
     get_reconciliation_count,
@@ -198,6 +199,11 @@ def cached_db_diagnostics(key: str) -> dict:
     return get_database_diagnostics()
 
 
+@st.cache_data(ttl=180, show_spinner=False)
+def cached_db_schema(key: str) -> list[dict]:
+    return list_database_objects()
+
+
 def _thaw_filters(frozen: tuple) -> dict:
     out = {}
     multi_keys = {"division", "branch", "product_family", "sector", "sale_type", "sale_nature", "sale_category"}
@@ -244,6 +250,7 @@ def clear_data_management_caches() -> None:
 
 def clear_diagnostics_cache() -> None:
     cached_db_diagnostics.clear()
+    cached_db_schema.clear()
 
 
 def clear_all_data_caches() -> None:

@@ -54,6 +54,7 @@ WORKSPACES = (
     "Data Management",
     "Sales Data Explorer",
     "Transit Insurance",
+    "SQL Query Explorer",
     "Database Diagnostics",
 )
 
@@ -71,6 +72,9 @@ if page == "Sales Data Explorer":
 elif page == "Transit Insurance":
     from ui.transit_insurance import render_transit_insurance
     render_transit_insurance()
+elif page == "SQL Query Explorer":
+    from ui.sql_explorer import render_sql_explorer
+    render_sql_explorer()
 elif page == "Database Diagnostics":
     from ui.db_diagnostics import render_db_diagnostics
     render_db_diagnostics()

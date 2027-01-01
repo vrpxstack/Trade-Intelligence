@@ -5,6 +5,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+from core.excel_export_service import dataframe_to_excel_bytes
 from core.parsing_utils import dataframe_to_safe_csv_bytes
 from core.sales_analytics_service import (
     get_sales_rows,
@@ -41,6 +42,7 @@ from ui.components import (
     render_section_header,
     run_fragment,
 )
+from ui.export_panel import render_sales_custom_export_panel
 from ui.formatting import format_indian_compact, format_indian_number, show_dataframe
 from ui.theme import PALETTE
 
@@ -228,11 +230,20 @@ def _render_transaction_details_fragment(key: str, filters: dict) -> None:
     result_df = pd.DataFrame(get_sales_rows(filters, limit=page_size, offset=(page - 1) * page_size))
     show_dataframe(result_df, raw_numeric=raw_mode, use_container_width=True, hide_index=True, height=440)
     if not result_df.empty:
-        st.download_button(
-            "Download current page (CSV)",
+        dl1, dl2 = st.columns([1, 1])
+        dl1.download_button(
+            "Download page (CSV)",
             dataframe_to_safe_csv_bytes(result_df),
             f"sales_details_page_{page}.csv",
             "text/csv",
+            key="sales_dl_page_csv",
+        )
+        dl2.download_button(
+            "Download page (Excel)",
+            dataframe_to_excel_bytes(result_df, sheet_name="Sales Details"),
+            f"sales_details_page_{page}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="sales_dl_page_xlsx",
         )
 
 
@@ -430,6 +441,18 @@ def render_sales_explorer() -> None:
         columns=4,
     )
     st.caption("Values retain the SAP source report's numeric basis. No currency conversion is applied.")
+
+    matching_rows = cached_sales_row_count(key, filters)
+    render_sales_custom_export_panel(
+        key=key,
+        filters=filters,
+        bundle=bundle,
+        matching_rows=matching_rows,
+        get_top_families_fn=lambda: pd.DataFrame(cached_sales_breakdown(key, "product_family", filters, 10)).rename(
+            columns={"dimension": "Product Family"}
+        ),
+        get_detail_rows_fn=lambda lim: pd.DataFrame(get_sales_rows(filters, limit=lim, offset=0)),
+    )
 
     quantity_rows = bundle["quantities"]
     if quantity_rows:

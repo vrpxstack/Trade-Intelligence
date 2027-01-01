@@ -298,7 +298,10 @@ def render_plotly(fig, key: str | None = None) -> None:
 
 def run_fragment(fn):
     """Wrap a function with `st.fragment` when available (Streamlit >= 1.37)."""
-    import streamlit as st
+    try:
+        import streamlit as st
+    except ImportError:
+        return fn
     frag = getattr(st, "fragment", None)
     if callable(frag):
         return frag(fn)

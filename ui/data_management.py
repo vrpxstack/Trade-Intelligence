@@ -8,6 +8,7 @@ from config import SOURCE_TYPES
 from core.database import get_connection, is_shared_hana_db
 from core.import_service import import_uploaded_file
 from core.normalization_service import normalize_all_supported_batches
+from core.excel_export_service import dataframe_to_excel_bytes
 from core.parsing_utils import dataframe_to_safe_csv_bytes
 from core.reconciliation_service import get_reconciliation_rows, reconcile_all
 from core.validation_service import validate_all_batches
@@ -33,6 +34,7 @@ from ui.components import (
     render_section_header,
     run_fragment,
 )
+from ui.export_panel import render_recon_custom_export_panel
 from ui.formatting import format_indian_number, show_dataframe
 from ui.theme import APP_VERSION
 
@@ -315,11 +317,18 @@ def _render_validation_tab(batches: pd.DataFrame) -> None:
     if r["issue_samples"]:
         issues_df = pd.DataFrame(r["issue_samples"])
         show_dataframe(issues_df, use_container_width=True, hide_index=True)
-        st.download_button(
+        v1, v2 = st.columns([1, 1])
+        v1.download_button(
             "Download issue samples (CSV)",
             data=dataframe_to_safe_csv_bytes(issues_df),
             file_name=f"validation_issues_batch_{r['batch_id']}.csv",
             mime="text/csv",
+        )
+        v2.download_button(
+            "Download issue samples (Excel)",
+            data=dataframe_to_excel_bytes(issues_df, sheet_name="Validation Issues"),
+            file_name=f"validation_issues_batch_{r['batch_id']}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     else:
         st.success("No missing or invalid values were found in the configured checks for this batch.")
@@ -354,11 +363,26 @@ def _render_reconciliation_explorer(key: str) -> None:
     )
     show_dataframe(shown, raw_numeric=raw_mode, use_container_width=True, hide_index=True, height=440)
     if not shown.empty:
-        st.download_button(
-            "Download current page (CSV)",
+        r1, r2 = st.columns([1, 1])
+        r1.download_button(
+            "Download page (CSV)",
             dataframe_to_safe_csv_bytes(shown),
             "invoice_shipping_reconciliation.csv",
             "text/csv",
+            key="rec_dl_page_csv",
+        )
+        r2.download_button(
+            "Download page (Excel)",
+            dataframe_to_excel_bytes(shown, sheet_name="Reconciliation"),
+            "invoice_shipping_reconciliation_page.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="rec_dl_page_xlsx",
+        )
+        render_recon_custom_export_panel(
+            key=key,
+            chosen_status=chosen_status,
+            total_rec=total_rec,
+            get_rows_fn=lambda lim: pd.DataFrame(get_reconciliation_rows(chosen_status, limit=lim, offset=0)),
         )
 
 

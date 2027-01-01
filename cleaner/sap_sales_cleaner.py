@@ -20,6 +20,8 @@ For genuine binary .xls files only:
 SAP Unicode text exports saved with an .xls extension are read directly.
 """
 
+import hashlib
+import json
 from pathlib import Path
 import re
 import math
@@ -401,6 +403,113 @@ def write_fast_excel_table(dataframe, output_path, sheet_name, table_name):
 
 SAP_CLEANER_VERSION = "SAP_Sales_Cleaner_v7_Faster"
 
+DEFAULT_CLEANER_RULES = {
+    "export_invoice_prefixes": ("EXP-",),
+    "interbranch_company_prefixes": (),
+    "sample_customer_names": ("sales & distribution",),
+    "export_sample_suffix": "export",
+    "scrap_item_prefixes": ("SCP",),
+    "marketing_item_prefixes": ("MKT",),
+}
+
+
+def _normalize_prefixes(values, fallback=(), upper=False):
+    items = fallback if values is None else values
+    normalized = []
+    for item in items:
+        if item is None:
+            continue
+        text = re.sub(r"\s+", " ", str(item).strip())
+        if text:
+            normalized.append(text.upper() if upper else text.casefold())
+    return tuple(dict.fromkeys(normalized))
+
+
+def _is_shared_rules_format(profile) -> bool:
+    if not isinstance(profile, dict):
+        return False
+    if "interbranch_party_pattern" in profile or "scrap_code_prefix" in profile or "marketing_code_prefix" in profile:
+        return False
+    return any(
+        key in profile
+        for key in (
+            "interbranch_company_prefixes",
+            "export_sample_suffix",
+            "scrap_item_prefixes",
+            "marketing_item_prefixes",
+        )
+    )
+
+
+def normalize_cleaner_rules(rules=None):
+    """Match SAP-Daily-Sales-Automation cleaner_engine.normalize_cleaner_rules() verbatim."""
+    cfg = rules or {}
+    export_suffix = re.sub(
+        r"\s+", " ", str(cfg.get("export_sample_suffix", DEFAULT_CLEANER_RULES["export_sample_suffix"])).strip()
+    ).casefold()
+    return {
+        "export_invoice_prefixes": _normalize_prefixes(
+            cfg.get("export_invoice_prefixes"),
+            DEFAULT_CLEANER_RULES["export_invoice_prefixes"],
+            upper=True,
+        ),
+        "interbranch_company_prefixes": _normalize_prefixes(
+            cfg.get("interbranch_company_prefixes"),
+            DEFAULT_CLEANER_RULES["interbranch_company_prefixes"],
+            upper=False,
+        ),
+        "sample_customer_names": set(
+            _normalize_prefixes(
+                cfg.get("sample_customer_names"),
+                DEFAULT_CLEANER_RULES["sample_customer_names"],
+                upper=False,
+            )
+        ),
+        "export_sample_suffix": export_suffix,
+        "scrap_item_prefixes": _normalize_prefixes(
+            cfg.get("scrap_item_prefixes"),
+            DEFAULT_CLEANER_RULES["scrap_item_prefixes"],
+            upper=True,
+        ),
+        "marketing_item_prefixes": _normalize_prefixes(
+            cfg.get("marketing_item_prefixes"),
+            DEFAULT_CLEANER_RULES["marketing_item_prefixes"],
+            upper=True,
+        ),
+    }
+
+
+def cleaner_rules_hash(rules=None) -> str:
+    """Deterministic SHA-256 matching SAP-Daily-Sales-Automation cleaner_rules_hash()."""
+    normalized = normalize_cleaner_rules(rules)
+    serializable = {
+        k: sorted(v) if isinstance(v, (set, frozenset)) else (list(v) if isinstance(v, tuple) else v)
+        for k, v in sorted(normalized.items())
+    }
+    raw = json.dumps(serializable, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _build_company_patterns(company_prefixes, export_sample_suffix):
+    """Compile inter-branch and export-sample regexes matching cleaner_engine._build_company_patterns()."""
+    if not company_prefixes:
+        return None, None
+    company_alt = "|".join(
+        r"\s+".join(re.escape(word) for word in prefix.split())
+        for prefix in company_prefixes
+    )
+    legal_entity = r"(?:pvt\s*\.?\s*ltd\.?|private\s+limited)"
+    if export_sample_suffix:
+        suffix_pat = r"\s+".join(re.escape(word) for word in export_sample_suffix.split())
+        export_sample_pat = rf"^(?:{company_alt})\s+{legal_entity}\s*-\s*{suffix_pat}$"
+        interbranch_pat = (
+            rf"^(?!(?:{company_alt})\s+{legal_entity}\s*-\s*{suffix_pat}$)"
+            rf"(?:{company_alt})\s+{legal_entity}(?:\s*-\s*.+)?$"
+        )
+        return interbranch_pat, export_sample_pat
+    interbranch_pat = rf"^(?:{company_alt})\s+{legal_entity}(?:\s*-\s*.+)?$"
+    return interbranch_pat, None
+
 _ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}(?:[T\s].*)?$")
 
 
@@ -454,19 +563,33 @@ def clean_dataframe(df, profile):
     for col in TEXT_COLUMNS:
         out[col] = to_text_series(out[col])
 
-    # Classify inter-branch sales from Party Name without changing
-    # Party Name or Branch. Pte Limited is deliberately excluded.
+    # Classify inter-branch, export, sample, and category using shared_cleaner_rules.json
+    # (preferred, matching SAP-Daily-Sales-Automation) or legacy sap_sales_cleaner_profile.json.
+    shared_mode = _is_shared_rules_format(profile)
+    active_rules = normalize_cleaner_rules(profile) if shared_mode else None
+
     party_name_normalized = (
         out["Party Name"].fillna("").astype(str).str.strip().str.casefold()
     )
-    interbranch_pattern = profile.get("interbranch_party_pattern", "")
-    is_interbranch = (
-        party_name_normalized.str.match(interbranch_pattern, case=False, na=False)
-        if interbranch_pattern else pd.Series(False, index=out.index)
-    )
-    exclusions = {str(x).strip().casefold() for x in profile.get("interbranch_exclusions", [])}
-    if exclusions:
-        is_interbranch = is_interbranch & ~party_name_normalized.isin(exclusions)
+    export_sample_pattern = None
+    if shared_mode:
+        interbranch_pattern, export_sample_pattern = _build_company_patterns(
+            active_rules["interbranch_company_prefixes"],
+            active_rules["export_sample_suffix"],
+        )
+        is_interbranch = (
+            party_name_normalized.str.match(interbranch_pattern, case=False, na=False)
+            if interbranch_pattern else pd.Series(False, index=out.index)
+        )
+    else:
+        interbranch_pattern = profile.get("interbranch_party_pattern", "")
+        is_interbranch = (
+            party_name_normalized.str.match(interbranch_pattern, case=False, na=False)
+            if interbranch_pattern else pd.Series(False, index=out.index)
+        )
+        exclusions = {str(x).strip().casefold() for x in profile.get("interbranch_exclusions", [])}
+        if exclusions:
+            is_interbranch = is_interbranch & ~party_name_normalized.isin(exclusions)
     out["Sale Classification"] = is_interbranch.map({
         True: "Inter-Branch Sale",
         False: "Commercial Sale",
@@ -476,7 +599,11 @@ def clean_dataframe(df, profile):
     invoice_prefix = (
         out["Invoice No"].fillna("").astype(str).str.strip().str.upper()
     )
-    export_prefixes = tuple(str(x).strip().upper() for x in profile.get("export_invoice_prefixes", []) if str(x).strip())
+    export_prefixes = (
+        active_rules["export_invoice_prefixes"]
+        if shared_mode
+        else tuple(str(x).strip().upper() for x in profile.get("export_invoice_prefixes", []) if str(x).strip())
+    )
     is_export_invoice = invoice_prefix.str.startswith(export_prefixes) if export_prefixes else pd.Series(False, index=out.index)
     out["Sale Type"] = is_export_invoice.map({
         True: "Export",
@@ -505,13 +632,20 @@ def clean_dataframe(df, profile):
     )
     out.loc[is_customer_credit_memo, "Sale Type"] = "Export"
 
-    # Classify Sample sales when Party Name matches either specified customer.
+    # Classify Sample sales (export-sample entities + configured sample customer names).
     # Matching is case-insensitive and ignores leading/trailing/repeated spaces.
     normalized_party_name = (
         out["Party Name"].fillna("").astype(str).str.strip().str.casefold()
     )  # whitespace already collapsed by to_text_series
-    sample_customer_names = {str(x).strip().casefold() for x in profile.get("sample_customer_names", [])}
-    is_sample_customer = normalized_party_name.isin(sample_customer_names)
+    if shared_mode:
+        is_export_sample = (
+            party_name_normalized.str.match(export_sample_pattern, case=False, na=False)
+            if export_sample_pattern else pd.Series(False, index=out.index)
+        )
+        is_sample_customer = is_export_sample | normalized_party_name.isin(active_rules["sample_customer_names"])
+    else:
+        sample_customer_names = {str(x).strip().casefold() for x in profile.get("sample_customer_names", [])}
+        is_sample_customer = normalized_party_name.isin(sample_customer_names)
     out["Sale Nature"] = is_sample_customer.map({
         True: "Sample",
         False: "Commercial",
@@ -531,12 +665,18 @@ def clean_dataframe(df, profile):
     no_code_or_family = code_blank & family_blank
 
     out["Sale Category"] = "Commercial"
-    scrap_prefix = str(profile.get("scrap_code_prefix", "")).strip().upper()
-    marketing_prefix = str(profile.get("marketing_code_prefix", "")).strip().upper()
-    if scrap_prefix:
-        out.loc[item_code.str.startswith(scrap_prefix), "Sale Category"] = "Scrap Sales"
-    if marketing_prefix:
-        out.loc[item_code.str.startswith(marketing_prefix), "Sale Category"] = "Marketing"
+    if shared_mode:
+        if active_rules["scrap_item_prefixes"]:
+            out.loc[item_code.str.startswith(active_rules["scrap_item_prefixes"]), "Sale Category"] = "Scrap Sales"
+        if active_rules["marketing_item_prefixes"]:
+            out.loc[item_code.str.startswith(active_rules["marketing_item_prefixes"]), "Sale Category"] = "Marketing"
+    else:
+        scrap_prefix = str(profile.get("scrap_code_prefix", "")).strip().upper()
+        marketing_prefix = str(profile.get("marketing_code_prefix", "")).strip().upper()
+        if scrap_prefix:
+            out.loc[item_code.str.startswith(scrap_prefix), "Sale Category"] = "Scrap Sales"
+        if marketing_prefix:
+            out.loc[item_code.str.startswith(marketing_prefix), "Sale Category"] = "Marketing"
 
     # Blank Code and Family with a Party Order No. indicates Bank Charges.
     is_bank_charge = no_code_or_family & party_order_no.ne("")
