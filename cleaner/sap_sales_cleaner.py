@@ -401,6 +401,28 @@ def write_fast_excel_table(dataframe, output_path, sheet_name, table_name):
 
 SAP_CLEANER_VERSION = "SAP_Sales_Cleaner_v7_Faster"
 
+_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}(?:[T\s].*)?$")
+
+
+def parse_invoice_dates(series):
+    """Parse ISO YYYY-MM-DD/YYYY/MM/DD strictly as Y-M-D and non-ISO strings day-first."""
+    parsed = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    non_null = series.notna()
+    if not non_null.any():
+        return parsed
+    text = series.loc[non_null].astype(str).str.strip()
+    is_iso = text.str.match(_ISO_DATE_PREFIX_RE)
+    if is_iso.any():
+        parsed.loc[text.index[is_iso]] = pd.to_datetime(
+            text.loc[is_iso], errors="coerce", dayfirst=False, format="mixed"
+        )
+    if (~is_iso).any():
+        parsed.loc[text.index[~is_iso]] = pd.to_datetime(
+            text.loc[~is_iso], errors="coerce", dayfirst=True, format="mixed"
+        )
+    return parsed
+
+
 def clean_dataframe(df, profile):
     """Return (cleaned_dataframe, validation_dataframe) using SAP Cleaner v7 rules."""
     if df.empty:
@@ -532,8 +554,8 @@ def clean_dataframe(df, profile):
     for col in NUMERIC_COLUMNS:
         out[col] = to_number_series(out[col])
 
-    # Date conversion and derived Invoice Month (supports mixed formats within one batch).
-    parsed_dates = pd.to_datetime(out["Invoice Date"], errors="coerce", dayfirst=True, format="mixed")
+    # Date conversion (ISO Y-M-D strictly, non-ISO day-first) and derived Invoice Month.
+    parsed_dates = parse_invoice_dates(out["Invoice Date"])
     out["Invoice Date"] = parsed_dates
     out["Invoice Month"] = parsed_dates.dt.strftime("%b-%Y")
     out.loc[parsed_dates.isna(), "Invoice Month"] = None

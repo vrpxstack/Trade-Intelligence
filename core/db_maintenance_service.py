@@ -12,10 +12,16 @@ import config
 from core.database import get_connection, checkpoint_wal as _checkpoint_wal
 
 _PAYLOAD_AUDIT_TARGETS = (
-    ("raw_source_rows", "payload_json", "Active source of truth"),
+    ("raw_payloads", "row_json", "Shared HANA content-addressed raw store"),
+    ("extraction_run_lines", None, "Shared HANA run-to-payload index"),
+    ("sales_documents_current", None, "Shared HANA reconciled state"),
+    ("cleaned_sales_current", None, "Shared HANA typed cleaned facts"),
+    ("cleaned_sales_validation_current", None, "Shared HANA validation flags"),
+    ("cancellation_adjustments", None, "Shared HANA reversal ledger"),
+    ("raw_source_rows", "payload_json", "Active source of truth (manual/ops)"),
     ("sales_fact_lines", "source_payload_json", "Legacy v0.3.0 (measure before deciding)"),
-    ("cleaned_sales_fact_lines", None, "Active v0.3.11 (payload removed)"),
-    ("cleaned_sales_validation", None, "Active validation layer"),
+    ("cleaned_sales_fact_lines", None, "Standalone v0.3.11 (payload removed)"),
+    ("cleaned_sales_validation", None, "Standalone validation layer"),
     ("invoice_master", "source_payload_json", "Active operational (duplicates raw)"),
     ("shipping_bill_records", "source_payload_json", "Active operational (duplicates raw)"),
     ("invoice_shipping_reconciliation", None, "Active reconciliation"),

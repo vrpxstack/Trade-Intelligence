@@ -1,15 +1,22 @@
+import re
 import sqlite3
 import time
 import shutil
 from datetime import datetime
 from contextlib import contextmanager
+from pathlib import Path
 import config
 
-# A longer timeout helps when Streamlit reruns or another local process briefly
-# holds the SQLite database. WAL also improves reader/writer coexistence.
-SQLITE_TIMEOUT_SECONDS = 30
-SQLITE_BUSY_TIMEOUT_MS = 30000
+# A longer timeout helps when Streamlit reruns or SAP-Daily-Sales-Automation
+# holds a brief WAL write transaction.
+SQLITE_TIMEOUT_SECONDS = 60
+SQLITE_BUSY_TIMEOUT_MS = 60000
 INIT_RETRIES = 8
+
+_LEGACY_MIG_INSERT_RE = re.compile(
+    r"INSERT\s+OR\s+IGNORE\s+INTO\s+schema_migrations\s*\(\s*version\s*\)\s*VALUES\s*\([^)]+\)\s*;?",
+    re.IGNORECASE,
+)
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -177,6 +184,79 @@ def get_connection():
     finally:
         conn.close()
 
+
+@contextmanager
+def get_readonly_connection():
+    """Open SQLite in read-only URI mode so analytics reads never block scheduled HANA writes."""
+    if config.DATABASE_PATH is None:
+        raise RuntimeError("Database folder has not been configured. Select a database folder in the application first.")
+    db_path = Path(config.DATABASE_PATH).resolve()
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database file not found: {db_path}")
+    uri = f"{db_path.as_uri()}?mode=ro"
+    conn = sqlite3.connect(
+        uri,
+        uri=True,
+        timeout=SQLITE_TIMEOUT_SECONDS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA query_only = ON")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def get_db_file_signature() -> str:
+    """Fast lock-free signature detecting external WAL commits from SAP-Daily-Sales-Automation."""
+    if config.DATABASE_PATH is None:
+        return ""
+    db_path = Path(config.DATABASE_PATH)
+    parts = [str(db_path)]
+    for candidate in (db_path, db_path.with_name(db_path.name + "-wal")):
+        try:
+            st = candidate.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("0:0")
+    return "|".join(parts)
+
+
+def is_shared_hana_db(conn: sqlite3.Connection | None = None) -> bool:
+    """True when the connected SQLite file contains SAP-Daily-Sales-Automation schema tables."""
+    def _check(c: sqlite3.Connection) -> bool:
+        names = {
+            r[0]
+            for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
+                "AND name IN ('schema_metadata','cleaned_sales_current','v_sales_facts_active')"
+            ).fetchall()
+        }
+        return {"schema_metadata", "cleaned_sales_current", "v_sales_facts_active"}.issubset(names)
+
+    if conn is not None:
+        return _check(conn)
+    if config.DATABASE_PATH is None or not Path(config.DATABASE_PATH).exists():
+        return False
+    with get_readonly_connection() as ro_conn:
+        return _check(ro_conn)
+
+
+def _ensure_ti_migrations_table(conn: sqlite3.Connection, shared_mode: bool) -> str:
+    """Use `ti_schema_migrations` in shared DBs to avoid colliding with SDSA's integer `schema_migrations`."""
+    if shared_mode:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS ti_schema_migrations (
+                   version TEXT PRIMARY KEY,
+                   applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+               )"""
+        )
+        return "ti_schema_migrations"
+    return "schema_migrations"
+
+
 _MIGRATIONS = [
     ("002_v020_normalized_reconciliation", "002_v020_normalized_reconciliation.sql", "pre_v020", None, False),
     ("003_v021_import_integrity", "003_v021_import_integrity.sql", "pre_v021", None, False),
@@ -195,7 +275,8 @@ def _has_existing_data(conn) -> bool:
     if has_batches and conn.execute("SELECT 1 FROM source_batches LIMIT 1").fetchone():
         return True
     user_tables = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='schema_migrations'"
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT IN ('schema_migrations','ti_schema_migrations')"
     ).fetchall()
     for (table_name,) in user_tables:
         if conn.execute(f'SELECT 1 FROM "{table_name}" LIMIT 1').fetchone():
@@ -249,11 +330,13 @@ def _preflight_reconciliation_duplicates(conn):
 
 
 def _apply_migrations(conn, db_path):
+    shared_mode = is_shared_hana_db(conn)
+    mig_table = _ensure_ti_migrations_table(conn, shared_mode)
     has_mig_table = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (mig_table,)
     ).fetchone() is not None
     applied = {
-        r[0] for r in conn.execute("SELECT version FROM schema_migrations")
+        r[0] for r in conn.execute(f"SELECT version FROM {mig_table}")
     } if has_mig_table else set()
     has_data = _has_existing_data(conn)
 
@@ -270,18 +353,28 @@ def _apply_migrations(conn, db_path):
         backup_path = None
         original_rows = original_raw_rows = None
         if verify_table:
-            if has_data:
-                _preflight_disk_space(db_path, version)
-            original_rows = conn.execute(f'SELECT COUNT(*) FROM "{verify_table}"').fetchone()[0]
-            original_raw_rows = conn.execute("SELECT COUNT(*) FROM raw_source_rows").fetchone()[0]
+            has_verify_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (verify_table,)
+            ).fetchone() is not None
+            if has_verify_table:
+                if has_data:
+                    _preflight_disk_space(db_path, version)
+                original_rows = conn.execute(f'SELECT COUNT(*) FROM "{verify_table}"').fetchone()[0]
+                original_raw_rows = conn.execute("SELECT COUNT(*) FROM raw_source_rows").fetchone()[0]
         if has_data:
             backup_path = _online_backup(conn, db_path, backup_tag)
 
-        conn.executescript(migration_file.read_text(encoding="utf-8"))
+        sql_text = migration_file.read_text(encoding="utf-8")
+        if shared_mode:
+            # Never insert TEXT migration versions into SDSA's INTEGER schema_migrations table.
+            sql_text = _LEGACY_MIG_INSERT_RE.sub("", sql_text)
+        conn.executescript(sql_text)
+        if shared_mode:
+            conn.execute(f"INSERT OR IGNORE INTO {mig_table}(version) VALUES (?)", (version,))
         conn.commit()
         applied.add(version)
 
-        if verify_table:
+        if verify_table and original_rows is not None:
             new_rows = conn.execute(f'SELECT COUNT(*) FROM "{verify_table}"').fetchone()[0]
             new_raw_rows = conn.execute("SELECT COUNT(*) FROM raw_source_rows").fetchone()[0]
             fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -294,7 +387,7 @@ def _apply_migrations(conn, db_path):
                     f"raw rows: {original_raw_rows:,} -> {new_raw_rows:,}; "
                     f"integrity: {integrity}; foreign-key errors: {len(fk_errors)}."
                 )
-        if vacuum and has_data:
+        if vacuum and has_data and original_rows:
             conn.execute("VACUUM")
 
 

@@ -1,3 +1,16 @@
+## v0.3.13 – Shared HANA SQLite database integration & ISO date fix
+
+- Adds read-only **Shared HANA DB** integration with `SAP-Daily-Sales-Automation` (schema `v3`):
+  - First-time setup now accepts either an exact shared `.sqlite3` / `.db` / `.sqlite` file path or a local folder (`export_intelligence.db`), retaining the repo-boundary guard.
+  - Isolates Trade Intelligence's operational migrations inside **`ti_schema_migrations`** (`TEXT`) when connected to a shared database (never modifying SDSA's `INTEGER` `schema_migrations` table).
+  - Opens read-only URI connections (`mode=ro`, `query_only = ON`, `busy_timeout = 60000`) for Sales Explorer and Transit Insurance analytics queries against `v_sales_facts_active` (automatically excluding `CANCELLED` SAP invoices).
+  - Keys caches on `get_db_file_signature()` (DB + WAL `mtime_ns:size`) so dashboards auto-refresh on the next interaction after a scheduled HANA pull commits.
+  - Adds sidebar DB mode badge, live HANA sync status / failed-run warning in Sales Explorer, sole-writer guidance in Data Management, and SDSA table entries in Database Diagnostics.
+  - Documents the cross-repo contract in [`docs/SHARED_DB_CONTRACT.md`](docs/SHARED_DB_CONTRACT.md).
+- Fixes the silent ISO date month/day swap bug in `cleaner/sap_sales_cleaner.py` (`parse_invoice_dates()` parses `YYYY-MM-DD` / `YYYY/MM/DD` strictly Y-M-D and non-ISO strings day-first).
+- Clamps pagination `number_input` state (`clamp_page_number()`) after filter changes and hides empty CSV download buttons.
+- Adds `tests/test_shared_db_integration.py` (live cross-repo producer → consumer test, ISO date test, exact-file setup test, pagination clamp test).
+
 ## v0.3.12 – Database optimisation, reconciliation reliability & stability
 
 - Adds migration `007_v0312_reconciliation_and_indexes` (fixes `UNMATCHED_SHIPPING_BILL` `NOT NULL` constraint, prevents duplicate `NULL`-sided rows, adds `record_fingerprint`).
@@ -72,7 +85,7 @@ Numeric values throughout the interface use Indian comma grouping (for example, 
 
 # Trade Intelligence
 
-**Current release: v0.3.11 — SQLite storage optimisation**
+**Current release: v0.3.13 — Shared HANA SQLite database integration & ISO date fix**
 
 **Integrated Sales, Export & Insurance Operations**
 
@@ -190,7 +203,7 @@ Never commit SQLite databases, the private cleaner profile, actual source workbo
 - Advanced IRM-to-invoice allocation and bank realization dashboards are not complete.
 - Invoice-to-shipping-bill matching remains a separate operational view based on SAP Export Sales and EDIS.
 
-Current version: **v0.3.11**.
+Current version: **v0.3.13**.
 
 
 ## Transit Insurance workspace (introduced in v0.3.2; retained in v0.3.5)

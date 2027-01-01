@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.13 – Shared HANA SQLite database integration, ISO date fix & UI hardening
+
+### Added / changed
+- **Shared database contract & adapter:** Added `docs/SHARED_DB_CONTRACT.md`. Updated `config.py` and `app.py` first-time setup to accept either an exact `.sqlite3` / `.db` / `.sqlite` file path (shared with `SAP-Daily-Sales-Automation` schema `v3`) or a local folder (`export_intelligence.db`), retaining the repo-boundary guard.
+- **Migration isolation & read-only access (`core/database.py`):** Added `get_readonly_connection()` (`mode=ro`, `PRAGMA query_only = ON`, `busy_timeout = 60000`), `get_db_file_signature()` (DB + WAL `mtime_ns:size`), `is_shared_hana_db()`, and `ti_schema_migrations` (`TEXT`) isolation when opening a shared SDSA database (stripping legacy `INSERT ... INTO schema_migrations` statements in memory).
+- **Live analytics routing:** Updated `core/sales_analytics_service.py` and `core/transit_insurance_service.py` to query `v_sales_facts_active` read-only in shared mode (excluding `CANCELLED` rows automatically) while preserving standalone `cleaned_sales_fact_lines` compatibility; added `get_hana_sync_status()` and `get_cleaner_validation_review_rows()`.
+- **Auto-refreshing UI & sync status:** Keyed `ui/cache.py:db_key()` on `get_db_file_signature()`; added sidebar mode badge (`Shared HANA DB (RO analytics)` / `Standalone DB`), live HANA sync status and failed-run warning in `ui/sales_explorer.py`, sole-writer notice in `ui/data_management.py`, and shared SDSA table auditing in `core/db_maintenance_service.py`.
+- **Correctness fixes:** Fixed ISO date month/day swapping in `cleaner/sap_sales_cleaner.py` via `parse_invoice_dates()`; added `clamp_page_number()` in `ui/components.py` to prevent `StreamlitValueAboveMaxError` on pagination inputs after filter narrowing; hid CSV download buttons when tables are empty.
+- **Tests & version sync:** Added `tests/test_shared_db_integration.py` (including cross-repo end-to-end producer → consumer verification) and aligned `README.md`, `CHANGELOG.md`, and `ui/theme.py` to `v0.3.13`.
+
 ## v0.3.12 – Database optimisation, reconciliation reliability & stability
 
 ### Added / changed
